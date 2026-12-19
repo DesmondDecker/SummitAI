@@ -228,6 +228,7 @@ def test_http_basics_formats_validation():
     S = _Server()
     try:
         assert S.call("GET", "/health")[0] == 200
+        assert S.call("GET", "/ready")[0] == 200
         st, h, b = S.call("POST", "/v1/chat", {"text": "remember the well is north", "session": "a"})
         assert st == 200 and json.loads(b)["reply"] == "Noted."
         for fmt, ctype in (("markdown", "text/markdown"), ("xml", "application/xml"), ("csv", "text/csv"), ("text", "text/plain")):
@@ -240,13 +241,32 @@ def test_http_basics_formats_validation():
         assert S.call("POST", "/v1/chat", {"text": "x" * 5000})[0] == 400
         assert S.call("POST", "/v1/chat", {"text": "hi", "session": "bad session!"})[0] == 400
         assert S.call("POST", "/v1/chat", {"text": "hi", "task": "launch_missiles"})[0] == 400
-        assert S.call("POST", "/v1/chat", raw="x" * 40000)[0] == 413
+        assert S.call("POST", "/v1/chat", raw="x" * (11 * 1024 * 1024))[0] == 413
         assert S.call("GET", "/nope")[0] == 404 and S.call("GET", "/v1/chat")[0] == 404
         st, h, b = S.call("POST", "/v1/translate", {"text": "aw yu du", "src": "krio", "tgt": "en"}); assert json.loads(b)["cached"] is False
         st, h, b = S.call("POST", "/v1/translate", {"text": "aw yu du", "src": "krio", "tgt": "en"}); assert json.loads(b)["cached"] is True
         assert "lang" in json.loads(S.call("POST", "/v1/identify", {"text": "aw yu du"})[2])
         m = json.loads(S.call("GET", "/metrics")[2]); assert m["counters"]["requests"] > 10 and m["latency_ms"]["p50"] is not None
         assert "Traceback" not in S.call("POST", "/v1/chat", {"text": "hi", "task": "ask"})[2]
+        st, h, b = S.call("POST", "/v1/vision", {"text": "Describe this crop", "image": "AAAA"})
+        assert st == 503 and "vision backend is not configured" in json.loads(b)["error"]
+        st, h, b = S.call("POST", "/v1/chat", {"text": "Describe this crop", "image": "AAAA"})
+        assert st == 503 and "vision backend is not configured" in json.loads(b)["error"]
+    finally:
+        S.close()
+
+
+def test_http_cors_preflight_and_vision_base64_validation():
+    S = _Server(["--cors-origin", "https://app.example"])
+    try:
+        st, h, b = S.call("OPTIONS", "/v1/chat")
+        assert st == 204
+        assert h["Access-Control-Allow-Origin"] == "https://app.example"
+        assert "Authorization" in h["Access-Control-Allow-Headers"]
+        st, h, b = S.call("GET", "/ready")
+        assert st == 200
+        ready = json.loads(b)
+        assert ready["status"] == "ready" and ready["vision"] is False
     finally:
         S.close()
 

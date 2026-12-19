@@ -58,6 +58,28 @@ class AnthropicBackend(Backend):
             raise BackendError(f"{type(e).__name__}: {e}") from e
 
 
+class LocalVisionBackend(Backend):
+    """Loads an official local vision-language checkpoint only from disk."""
+    name = "qwen-vision-local"
+    answer_all = True
+
+    def __init__(self, model_path, device="auto"):
+        from .vision import LocalVisionRuntime
+        try:
+            self.runtime = LocalVisionRuntime(model_path, device=device)
+        except Exception as exc:
+            raise BackendError(f"cannot load local vision model: {exc}") from exc
+
+    def complete(self, messages, system=None, max_tokens=512, images=None):
+        if not images:
+            raise BackendError("at least one image is required")
+        try:
+            prompt = messages[-1].get("content", "") if messages else "Describe this image."
+            return self.runtime.respond(prompt, images[0], max_new_tokens=max_tokens)
+        except Exception as exc:
+            raise BackendError(f"local vision inference failed: {exc}") from exc
+
+
 class LocalQwenBackend(Backend):
     """Loads Summit's local Qwen base checkpoint (and optional Summit LoRA) for runtime chat."""
     name = "qwen-local"

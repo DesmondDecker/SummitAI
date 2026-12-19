@@ -107,6 +107,10 @@ class Dialogue:
         return self._out(s, "Noted." if new else "I already have that.", "remember", source="session")
 
     def _ask(self, s, question, lang):
+        from .agriculture import answer_agriculture, is_agriculture_question
+        if is_agriculture_question(question):
+            reply = answer_agriculture(question, lang)
+            return self._out(s, reply, "ask", lang=lang, source="agriculture-guidance", safety="local-extension-confirmation-required")
         facts = (s.recall(question, 2) + [t for _, it in self.bot.recall(question, 2) for t in [it["text"]]])[:3]
         local = None
         if facts and not is_complex(question):

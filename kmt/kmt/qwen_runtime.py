@@ -80,7 +80,7 @@ class QwenRuntime:
         self.tokenizer = AutoTokenizer.from_pretrained(model_path, local_files_only=local_files_only)
         self.model = AutoModelForCausalLM.from_pretrained(
             model_path,
-            torch_dtype=dtype,
+            dtype=dtype,
             local_files_only=local_files_only,
             attn_implementation="eager",
         )
@@ -100,7 +100,8 @@ class QwenRuntime:
 
     def _encode(self, messages):
         return self.tokenizer.apply_chat_template(
-            messages, tokenize=True, add_generation_prompt=True, return_tensors="pt"
+            messages, tokenize=True, add_generation_prompt=True, return_tensors="pt",
+            enable_thinking=False,
         ).to(self.device)
 
     def respond(self, messages, system=DEFAULT_SYSTEM, max_new_tokens=256):
@@ -116,9 +117,14 @@ class QwenRuntime:
         with self.torch.inference_mode():
             output = self.model.generate(
                 input_ids=input_ids,
+                attention_mask=self.torch.ones_like(input_ids),
                 max_new_tokens=max_new_tokens,
                 do_sample=False,
-                repetition_penalty=1.05,
+                temperature=None,
+                top_p=None,
+                top_k=None,
+                repetition_penalty=1.15,
+                no_repeat_ngram_size=3,
                 pad_token_id=(self.tokenizer.pad_token_id if self.tokenizer.pad_token_id is not None
                               else self.tokenizer.eos_token_id),
                 eos_token_id=self.tokenizer.eos_token_id,

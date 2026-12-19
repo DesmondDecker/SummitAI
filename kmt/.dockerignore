@@ -1,0 +1,11 @@
+.venv-qwen/
+.venv/
+__pycache__/
+*.pyc
+.git/
+.gitignore
+outputs/
+runs/
+checkpoints/
+checkpoints_krio/
+memory/qwen_history.json

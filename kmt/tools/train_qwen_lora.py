@@ -12,15 +12,28 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from kmt.qwen_runtime import DEFAULT_SYSTEM
 
+LORA_RANK = 8
+LORA_ALPHA = 16
+EXPANDED_LORA_RANK = 16
+EXPANDED_LORA_ALPHA = 32
 
-def load_jsonl(path, limit=None):
+
+def load_jsonl(path, limit=None, seed=13):
     rows = []
+    rng = random.Random(seed)
+    seen = 0
     with open(path, encoding="utf-8") as source:
         for line in source:
-            if line.strip():
-                rows.append(json.loads(line))
-                if limit and len(rows) >= limit:
-                    break
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            if limit is None or len(rows) < limit:
+                rows.append(row)
+            else:
+                replacement = rng.randrange(seen + 1)
+                if replacement < limit:
+                    rows[replacement] = row
+            seen += 1
     return rows
 
 
@@ -83,8 +96,12 @@ def encode_example(tokenizer, row, max_length):
     messages = [{"role": "system", "content": DEFAULT_SYSTEM}, *row["messages"]]
     if messages[-1]["role"] != "assistant":
         return None
-    prompt = tokenizer.apply_chat_template(messages[:-1], tokenize=True, add_generation_prompt=True)
-    full = tokenizer.apply_chat_template(messages, tokenize=True, add_generation_prompt=False)
+    prompt = tokenizer.apply_chat_template(
+        messages[:-1], tokenize=True, add_generation_prompt=True, enable_thinking=False
+    )
+    full = tokenizer.apply_chat_template(
+        messages, tokenize=True, add_generation_prompt=False, enable_thinking=False
+    )
     if full[:len(prompt)] != prompt:
         raise ValueError("Qwen chat template prefix mismatch; refusing to mis-mask SFT labels")
     if len(full) > max_length or len(full) <= len(prompt):
@@ -132,6 +149,70 @@ def evaluate(model, rows, pad_id, device, max_batches=32):
     return sum(losses) / max(1, len(losses))
 
 
+def copy_expanded_lora_weights(model, source_state):
+    """Copy a rank-8 adapter into rank-16 LoRA tensors without changing its output."""
+    target_state = model.state_dict()
+
+    def canonicalize(key):
+        return key.replace(".lora_A.default.", ".lora_A.").replace(".lora_B.default.", ".lora_B.")
+
+    source_keys = {canonicalize(key): key for key in source_state if ".lora_" in key}
+    target_keys = {canonicalize(key): key for key in target_state if ".lora_" in key}
+    if not source_keys or source_keys.keys() != target_keys.keys():
+        raise ValueError("source and target adapters must contain the same LoRA tensor keys")
+
+    import torch
+    with torch.no_grad():
+        for key in sorted(source_keys):
+            source = source_state[source_keys[key]].to(
+                device=target_state[target_keys[key]].device, dtype=target_state[target_keys[key]].dtype
+            )
+            target = target_state[target_keys[key]]
+            if ".lora_A." in key:
+                if source.ndim != 2 or target.ndim != 2 or source.shape[1] != target.shape[1]:
+                    raise ValueError(f"incompatible LoRA A tensor shape for {key}")
+                if source.shape[0] >= target.shape[0]:
+                    raise ValueError(f"source LoRA A rank must be smaller than target rank for {key}")
+                target[:source.shape[0], :].copy_(source)
+            elif ".lora_B." in key:
+                if source.ndim != 2 or target.ndim != 2 or source.shape[0] != target.shape[0]:
+                    raise ValueError(f"incompatible LoRA B tensor shape for {key}")
+                if source.shape[1] >= target.shape[1]:
+                    raise ValueError(f"source LoRA B rank must be smaller than target rank for {key}")
+                target[:, :source.shape[1]].copy_(source)
+                target[:, source.shape[1]:].zero_()
+            else:
+                raise ValueError(f"unsupported LoRA tensor in adapter: {key}")
+    return len(source_keys)
+
+
+def load_expanded_lora_adapter(model, adapter_path):
+    with open(os.path.join(adapter_path, "adapter_config.json"), encoding="utf-8") as source:
+        config = json.load(source)
+    if (config.get("peft_type") != "LORA" or config.get("r") != LORA_RANK
+            or config.get("lora_alpha") != LORA_ALPHA
+            or config.get("use_dora") or config.get("modules_to_save")):
+        raise ValueError("adapter must be a standard rank-8 LoRA with alpha 16 and no saved extra modules")
+    if EXPANDED_LORA_ALPHA / EXPANDED_LORA_RANK != config["lora_alpha"] / config["r"]:
+        raise ValueError("expanded adapter scaling must match the source adapter scaling")
+
+    from safetensors.torch import load_file
+    source_state = load_file(os.path.join(adapter_path, "adapter_model.safetensors"), device="cpu")
+    return copy_expanded_lora_weights(model, source_state)
+
+
+def get_lora_hyperparameters(model):
+    configs = getattr(model, "peft_config", None)
+    if not configs:
+        raise ValueError("model has no PEFT adapter configuration")
+    config = next(iter(configs.values()))
+    rank = getattr(config, "r", None)
+    alpha = getattr(config, "lora_alpha", None)
+    if not isinstance(rank, int) or not isinstance(alpha, int):
+        raise ValueError("adapter rank and alpha must be integers")
+    return rank, alpha
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base-model", required=True, help="local Qwen base checkpoint directory")
@@ -141,6 +222,8 @@ def main(argv=None):
     parser.add_argument("--base-revision", default="")
     parser.add_argument("--base-license", default="unknown")
     parser.add_argument("--resume-adapter", default="", help="continue training from an existing compatible LoRA adapter")
+    parser.add_argument("--expand-adapter", default="",
+                        help="expand a rank-8 LoRA adapter to rank 16 while preserving its learned weights")
     parser.add_argument("--max-steps", type=int, default=100)
     parser.add_argument("--max-examples", type=int, default=5000)
     parser.add_argument("--max-validation", type=int, default=512)
@@ -159,6 +242,8 @@ def main(argv=None):
         parser.error("training sizes and intervals must be positive")
     if args.max_teacher_examples < 0:
         parser.error("max-teacher-examples cannot be negative")
+    if args.resume_adapter and args.expand_adapter:
+        parser.error("--resume-adapter and --expand-adapter cannot be used together")
     if not os.path.isfile(os.path.join(args.data, "manifest.json")):
         parser.error("dataset manifest missing; run tools/prepare_qwen_data.py first")
     if not os.path.isdir(args.base_model):
@@ -179,6 +264,8 @@ def main(argv=None):
         device = "cpu"
     if device == "cuda" and not torch.cuda.is_available():
         raise SystemExit("CUDA was requested but this Python environment has no CUDA-enabled device.")
+    if args.expand_adapter and not os.path.isdir(args.expand_adapter):
+        parser.error("--expand-adapter must point to a local adapter directory")
     config = AutoConfig.from_pretrained(args.base_model, local_files_only=True)
     estimated_parameters = estimate_parameter_count(config)
     if device == "cpu" and estimated_parameters and estimated_parameters >= 1_000_000_000:
@@ -206,23 +293,28 @@ def main(argv=None):
             base, args.resume_adapter, is_trainable=True, local_files_only=True
         )
     else:
+        expanding = bool(args.expand_adapter)
         lora = LoraConfig(
-            r=8,
-            lora_alpha=16,
+            r=EXPANDED_LORA_RANK if expanding else LORA_RANK,
+            lora_alpha=EXPANDED_LORA_ALPHA if expanding else LORA_ALPHA,
             lora_dropout=0.05,
             bias="none",
             task_type="CAUSAL_LM",
             target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
         )
         model = get_peft_model(base, lora)
+        if expanding:
+            copied_tensors = load_expanded_lora_adapter(model, args.expand_adapter)
+            print(f"expanded existing adapter; copied {copied_tensors} LoRA tensors at matching scale", flush=True)
     model = model.to(device)
     model.print_trainable_parameters()
     trainable_parameters = sum(parameter.numel() for parameter in model.parameters() if parameter.requires_grad)
+    lora_rank, lora_alpha = get_lora_hyperparameters(model)
 
-    raw_train = load_jsonl(os.path.join(args.data, "train.jsonl"), args.max_examples)
+    raw_train = load_jsonl(os.path.join(args.data, "train.jsonl"), args.max_examples, args.seed)
     teacher_rows = load_approved_teacher_rows(args.approved_teacher_data, args.max_teacher_examples)
     raw_train.extend(teacher_rows)
-    raw_val = load_jsonl(os.path.join(args.data, "validation.jsonl"), args.max_validation)
+    raw_val = load_jsonl(os.path.join(args.data, "validation.jsonl"), args.max_validation, args.seed + 1)
     train_rows, skipped_train = encode_rows(raw_train, tokenizer, args.max_length)
     val_rows, skipped_val = encode_rows(raw_val, tokenizer, args.max_length)
     if not train_rows or not val_rows:
@@ -287,7 +379,10 @@ def main(argv=None):
         "training_sources": json.load(open(os.path.join(args.data, "manifest.json"), encoding="utf-8"))["sources"],
         "method": "LoRA supervised fine-tuning",
         "approved_teacher_examples": len(teacher_rows),
-        "lora_rank": 8,
+        "lora_rank": lora_rank,
+        "lora_alpha": lora_alpha,
+        "expanded_from_adapter": os.path.abspath(args.expand_adapter) if args.expand_adapter else None,
+        "resumed_from_adapter": os.path.abspath(args.resume_adapter) if args.resume_adapter else None,
         "steps": step,
         "best_validation_loss": best_loss,
         "device": device,

@@ -33,9 +33,18 @@ def main(argv=None):
     parser.add_argument("--history", default="memory/qwen_history.json")
     parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
     parser.add_argument("--max-new-tokens", type=int, default=192)
+    parser.add_argument("--vision-model", default=os.environ.get("SUMMIT_VISION_MODEL"), help="optional local vision-language checkpoint directory")
+    parser.add_argument("--vision-device", choices=("auto", "cpu", "cuda"), default="auto")
     args = parser.parse_args(argv)
 
     runtime = QwenRuntime(args.model, args.adapter, args.device)
+    vision = None
+    if args.vision_model:
+        from kmt.vision import LocalVisionRuntime
+        try:
+            vision = LocalVisionRuntime(args.vision_model, args.vision_device)
+        except Exception as exc:
+            print(f"Warning: vision unavailable: {exc}")
     messages = load_history(args.history)
     status = "fine-tuned Summit adapter" if args.adapter else "raw pretrained base (not instruction-tuned)"
     print(f"Summit Qwen ready on {runtime.device} using {status}. /reset clears this conversation; /quit exits.")
@@ -48,6 +57,23 @@ def main(argv=None):
             continue
         if text in {"/quit", "/exit"}:
             break
+        if text.startswith("/image"):
+            if vision is None:
+                print("Vision is not configured. Start with --vision-model <local-directory>.")
+                continue
+            parts = text.split(maxsplit=2)
+            if len(parts) < 2:
+                print("Usage: /image <path-or-base64> [question]")
+                continue
+            image = parts[1]
+            prompt = parts[2] if len(parts) == 3 else "Describe this image and identify visible crops or plant symptoms."
+            try:
+                reply = vision.respond(prompt, image, max_new_tokens=args.max_new_tokens)
+            except Exception as exc:
+                print(f"Summit could not inspect the image: {exc}")
+                continue
+            print(reply)
+            continue
         if text == "/reset":
             messages.clear()
             save_history(args.history, messages)

@@ -354,7 +354,12 @@ def test_qwen_data_splits_and_response_only_mask():
     from tools.train_qwen_lora import encode_example
 
     class FakeTokenizer:
-        def apply_chat_template(self, messages, tokenize=True, add_generation_prompt=False):
+        def __init__(self):
+            self.thinking_modes = []
+
+        def apply_chat_template(self, messages, tokenize=True, add_generation_prompt=False,
+                                enable_thinking=None):
+            self.thinking_modes.append(enable_thinking)
             ids = [1]
             for message in messages:
                 ids.append({"system": 2, "user": 3, "assistant": 4}[message["role"]])
@@ -363,9 +368,11 @@ def test_qwen_data_splits_and_response_only_mask():
                 ids.append(4)
             return ids
 
-    encoded = encode_example(FakeTokenizer(), {"messages": [
+    fake_tokenizer = FakeTokenizer()
+    encoded = encode_example(fake_tokenizer, {"messages": [
         {"role": "user", "content": "hello"}, {"role": "assistant", "content": "hi"},
     ]}, max_length=1000)
+    assert fake_tokenizer.thinking_modes == [False, False]
     first_target = next(i for i, label in enumerate(encoded["labels"]) if label != -100)
     assert first_target > 0 and all(label == -100 for label in encoded["labels"][:first_target])
     accepted = {"lang": "en", "role": "assistant", "text": "answer", "tree_state": "ready_for_export",
@@ -402,6 +409,65 @@ def test_qwen_data_splits_and_response_only_mask():
         assert len(splits["train"]) == 2 and len(splits["test"]) == 2 and not splits["validation"]
 
 
+def test_user_summary_data_grouped_splits():
+    import json
+    from tools.prepare_user_summaries import _split_for_group, prepare_examples
+    from hashlib import sha256
+
+    texts = {}
+    index = 0
+    while len(texts) < 3:
+        user = f"distinct article {index}"
+        group_id = sha256(user.casefold().encode("utf-8")).hexdigest()
+        texts.setdefault(_split_for_group(group_id), user)
+        index += 1
+    rows = []
+    for split_name, user in texts.items():
+        rows.append({"messages": [
+            {"role": "system", "content": "Summarize in one sentence."},
+            {"role": "user", "content": user},
+            {"role": "assistant", "content": f"Summary of {user}."},
+        ]})
+    shared = texts["train"]
+    duplicate = {"messages": [
+        {"role": "system", "content": "Summarize in one sentence."},
+        {"role": "user", "content": shared},
+        {"role": "assistant", "content": f"Summary of {shared}."},
+    ]}
+    rows.extend([duplicate, {
+        "messages": [
+            {"role": "system", "content": "Extract the key point."},
+            {"role": "user", "content": shared},
+            {"role": "assistant", "content": f"Key point from {shared}."},
+        ],
+    }])
+
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "input.jsonl")
+        with open(path, "w", encoding="utf-8") as target:
+            target.writelines(json.dumps(row) + "\n" for row in rows)
+        splits, stats = prepare_examples(path)
+
+    assert stats["exact_duplicates_removed"] == 1
+    assert sum(map(len, splits.values())) == 4
+    seen_groups = {}
+    for split, examples in splits.items():
+        for example in examples:
+            group_id = example["group_id"]
+            assert seen_groups.setdefault(group_id, split) == split
+            assert example["messages"][0]["content"].startswith(
+                ("Summarize in one sentence.", "Extract the key point.")
+            )
+    shared_group = "user-summary:" + sha256(shared.casefold().encode("utf-8")).hexdigest()
+    shared_examples = [
+        (split, example)
+        for split, examples in splits.items() for example in examples
+        if example["group_id"] == shared_group
+    ]
+    assert len(shared_examples) == 2
+    assert len({split for split, _ in shared_examples}) == 1
+
+
 def test_qwen_local_runtime_and_distillation_gates():
     from kmt.qwen_runtime import DEFAULT_SYSTEM, normalize_messages, trim_history
     from tools.distill_qwen import teacher_answer
@@ -432,6 +498,244 @@ def test_qwen_local_runtime_and_distillation_gates():
             out.write("\n".join(json.dumps(row) for row in rows) + "\n")
         assert len(load_approved_teacher_rows(path, 1)) == 1
         assert load_approved_teacher_rows(path, 0) == []
+
+
+def test_expanding_lora_adapter_preserves_existing_weights():
+    import torch
+    from tools.train_qwen_lora import copy_expanded_lora_weights
+
+    class TinyAdapter(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layer = torch.nn.Module()
+            self.layer.lora_A = torch.nn.Module()
+            self.layer.lora_A.default = torch.nn.Module()
+            self.layer.lora_A.default.weight = torch.nn.Parameter(torch.full((16, 5), -1.0))
+            self.layer.lora_B = torch.nn.Module()
+            self.layer.lora_B.default = torch.nn.Module()
+            self.layer.lora_B.default.weight = torch.nn.Parameter(torch.full((7, 16), 1.0))
+
+    model = TinyAdapter()
+    source = {
+        "layer.lora_A.weight": torch.arange(40, dtype=torch.float32).reshape(8, 5),
+        "layer.lora_B.weight": torch.arange(56, dtype=torch.float32).reshape(7, 8),
+    }
+    copied = copy_expanded_lora_weights(model, source)
+    assert copied == 2
+    assert torch.equal(model.layer.lora_A.default.weight[:8], source["layer.lora_A.weight"])
+    assert torch.equal(model.layer.lora_A.default.weight[8:], torch.full((8, 5), -1.0))
+    assert torch.equal(model.layer.lora_B.default.weight[:, :8], source["layer.lora_B.weight"])
+    assert torch.count_nonzero(model.layer.lora_B.default.weight[:, 8:]) == 0
+
+    try:
+        copy_expanded_lora_weights(model, {"layer.lora_A.weight": source["layer.lora_A.weight"]})
+        raise AssertionError("incomplete source adapter was accepted")
+    except ValueError:
+        pass
+
+
+def test_qwen_lora_hyperparameters_reflect_loaded_adapter():
+    from types import SimpleNamespace
+    from tools.train_qwen_lora import get_lora_hyperparameters
+
+    model = SimpleNamespace(peft_config={"default": SimpleNamespace(r=16, lora_alpha=32)})
+    assert get_lora_hyperparameters(model) == (16, 32)
+
+
+def test_qwen_training_loader_samples_full_split_reproducibly():
+    import json
+    from tools.train_qwen_lora import load_jsonl
+
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "train.jsonl")
+        with open(path, "w", encoding="utf-8") as target:
+            for index in range(1000):
+                target.write(json.dumps({"group_id": str(index)}) + "\n")
+
+        first = load_jsonl(path, 64, seed=7)
+        second = load_jsonl(path, 64, seed=7)
+        sampled_ids = [int(row["group_id"]) for row in first]
+        assert len(first) == 64
+        assert sampled_ids == [int(row["group_id"]) for row in second]
+        assert max(sampled_ids) > 100
+
+
+def test_agriculture_guidance_and_safety():
+    from kmt.agriculture import answer_agriculture, is_agriculture_question
+
+    assert is_agriculture_question("How can I protect my cassava crop from pests?")
+    assert is_agriculture_question("Wetin mek di kasava lid dem turn yellow?")
+    assert not is_agriculture_question("What is the weather in Freetown?")
+    answer = answer_agriculture("How should I use fertilizer on rice?", "en")
+    assert "Agricultural guidance:" in answer
+    assert "local agricultural extension officer" in answer
+    krio_answer = answer_agriculture("Wetin mek mi kasava plant sik?", "krio")
+    assert "Agrikultura advays:" in krio_answer
+    assert "ɛkstɛnshɔn" in krio_answer
+
+
+def test_vision_optional_runtime_fails_safely():
+    from kmt.vision import LocalVisionRuntime, VisionUnavailableError
+
+    try:
+        LocalVisionRuntime("missing-vision-model", device="cpu")
+        raise AssertionError("missing vision model was accepted")
+    except VisionUnavailableError as exc:
+        assert "Pillow" in str(exc) or "local directory" in str(exc) or "cannot load" in str(exc)
+
+
+def test_local_language_data_is_balanced_and_leakage_free():
+    import json
+    from tools.prepare_local_language_data import SOURCE_NAME, prepare_dataset
+
+    with tempfile.TemporaryDirectory() as tmp:
+        source_dir = os.path.join(tmp, "source")
+        os.makedirs(source_dir)
+        with open(os.path.join(source_dir, "manifest.json"), "w", encoding="utf-8") as target:
+            json.dump({"sources": {SOURCE_NAME: {"license": "test fixture"}}}, target)
+
+        def pair_rows(language, group_id, suffix):
+            name = language.title()
+            return [
+                {
+                    "group_id": group_id, "source": SOURCE_NAME, "language": "en",
+                    "messages": [
+                        {"role": "user", "content": f"Translate from English to {name}: hello {suffix}"},
+                        {"role": "assistant", "content": f"local {suffix}"},
+                    ],
+                },
+                {
+                    "group_id": group_id, "source": SOURCE_NAME, "language": language,
+                    "messages": [
+                        {"role": "user", "content": f"Translate from {name} to English: local {suffix}"},
+                        {"role": "assistant", "content": f"hello {suffix}"},
+                    ],
+                },
+            ]
+
+        train_rows, test_rows = [], []
+        for language in ("krio", "mende", "temne"):
+            for index in range(20):
+                train_rows.extend(pair_rows(language, f"local-pair:{language}:{index}", f"train {index}"))
+            test_rows.extend(pair_rows(language, f"local-pair:{language}:heldout", "heldout"))
+        train_rows.append({
+            "group_id": "jw:excluded", "source": "jw_krio", "messages": [
+                {"role": "user", "content": "do not use"},
+                {"role": "assistant", "content": "excluded"},
+            ],
+        })
+        for split, rows in (("train", train_rows), ("test", test_rows)):
+            with open(os.path.join(source_dir, f"{split}.jsonl"), "w", encoding="utf-8") as target:
+                target.writelines(json.dumps(row) + "\n" for row in rows)
+
+        splits, stats, _ = prepare_dataset(source_dir)
+
+    train_groups = {row["group_id"] for row in splits["train"]}
+    validation_groups = {row["group_id"] for row in splits["validation"]}
+    test_groups = {row["group_id"] for row in splits["test"]}
+    assert not train_groups & validation_groups
+    assert not train_groups & test_groups
+    assert not validation_groups & test_groups
+    assert stats["group_counts"]["validation"] == {"krio": 17, "mende": 17, "temne": 17}
+    assert stats["row_counts"]["validation"] == {"krio": 34, "mende": 34, "temne": 34}
+    assert {row["local_language"] for row in splits["validation"][:64]} == {"krio", "mende", "temne"}
+    assert len(splits["test"]) == 6
+    assert all(row["source"] == SOURCE_NAME for split in splits.values() for row in split)
+
+
+def test_authorized_krio_data_is_deduplicated_and_group_split():
+    import json
+    from tools.prepare_authorized_krio_data import (
+        AUTHORIZED_SOURCE, BASE_SOURCE, prepare_dataset,
+    )
+
+    with tempfile.TemporaryDirectory() as tmp:
+        approved = os.path.join(tmp, "approved")
+        os.makedirs(approved)
+        with open(os.path.join(approved, "manifest.json"), "w", encoding="utf-8") as target:
+            json.dump({"sources": {BASE_SOURCE: {"license": "fixture"}}}, target)
+
+        def base_row(english, krio):
+            return {
+                "group_id": f"local-pair:{english}", "source": BASE_SOURCE,
+                "local_language": "krio", "language": "en",
+                "messages": [
+                    {"role": "user", "content": f"Translate from English to Krio:\n{english}"},
+                    {"role": "assistant", "content": krio},
+                ],
+            }
+
+        for split in ("train", "validation", "test"):
+            with open(os.path.join(approved, f"{split}.jsonl"), "w", encoding="utf-8") as target:
+                target.write(json.dumps(base_row(f"approved {split}", f"kriyo {split}")) + "\n")
+
+        first_path = os.path.join(tmp, "first.jsonl")
+        second_path = os.path.join(tmp, "second.jsonl")
+        with open(first_path, "w", encoding="utf-8") as target:
+            target.writelines([
+                json.dumps({"eng": "Hello world", "kri": "Salone tok"}) + "\n",
+                json.dumps({"eng": "Good morning", "kri": "Gud mɔnin"}) + "\n",
+            ])
+        with open(second_path, "w", encoding="utf-8") as target:
+            target.write(json.dumps({"messages": [
+                {"role": "system", "content": "Translate."},
+                {"role": "user", "content": " hello   world "},
+                {"role": "assistant", "content": "Salone tok"},
+            ]}) + "\n")
+
+        splits, stats, _, _ = prepare_dataset(approved, [first_path, second_path])
+
+    assert stats["input_rows"] == 3
+    assert stats["unique_authorized_pairs"] == 2
+    assert stats["duplicate_pairs_removed"] == 1
+    groups = {name: {row["group_id"] for row in rows} for name, rows in splits.items()}
+    assert not groups["train"] & groups["validation"]
+    assert not groups["train"] & groups["test"]
+    assert not groups["validation"] & groups["test"]
+    assert sum(row["source"] == AUTHORIZED_SOURCE for rows in splits.values() for row in rows) == 4
+
+
+def test_local_language_evaluator_filters_authorized_source():
+    import json
+    from tools.evaluate_local_languages import select_test_groups
+    from tools.prepare_authorized_krio_data import AUTHORIZED_SOURCE
+
+    group_id = "krio-en:heldout"
+    rows = [
+        {
+            "group_id": group_id, "source": AUTHORIZED_SOURCE,
+            "local_language": "krio", "language": "en",
+            "messages": [
+                {"role": "user", "content": "Translate from English to Krio:\nhello"},
+                {"role": "assistant", "content": "salone tok"},
+            ],
+        },
+        {
+            "group_id": group_id, "source": AUTHORIZED_SOURCE,
+            "local_language": "krio", "language": "krio",
+            "messages": [
+                {"role": "user", "content": "Translate from Krio to English:\nsalone tok"},
+                {"role": "assistant", "content": "hello"},
+            ],
+        },
+        {
+            "group_id": "other:source", "source": "Summit local manuals",
+            "local_language": "krio", "language": "en",
+            "messages": [
+                {"role": "user", "content": "Translate from English to Krio:\nbye"},
+                {"role": "assistant", "content": "bai"},
+            ],
+        },
+    ]
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "test.jsonl")
+        with open(path, "w", encoding="utf-8") as target:
+            target.writelines(json.dumps(row) + "\n" for row in rows)
+        selected = select_test_groups(path, 1, AUTHORIZED_SOURCE, ("krio",))
+
+    assert set(selected) == {"krio"}
+    assert len(selected["krio"]) == 2
+    assert {row["source"] for row in selected["krio"]} == {AUTHORIZED_SOURCE}
 
 
 def test_qwen_verified_arithmetic_curriculum_and_math_eval():
@@ -570,7 +874,16 @@ if __name__ == "__main__":
               test_assistant_survives_hostile_input, test_assistant_memory_persists_and_newest_correction_wins,
               test_assistant_abstains_when_calibration_says_untrusted, test_lookup_canonical_keys_alternatives_and_quality, test_lookup_did_you_mean_and_short_word_rules, test_seeding_skips_low_quality_entries, test_gloss_lookup_from_dictionary_entries, test_assistant_detects_mismatched_files, test_checkpoint_roundtrip_is_exact_and_atomic,
               test_memory_scales_and_matches_exactly, test_distillation_rejects_unverified_teacher_steps,
-              test_qwen_data_splits_and_response_only_mask, test_qwen_local_runtime_and_distillation_gates,
+              test_qwen_data_splits_and_response_only_mask, test_user_summary_data_grouped_splits,
+              test_qwen_local_runtime_and_distillation_gates,
+              test_expanding_lora_adapter_preserves_existing_weights,
+              test_qwen_lora_hyperparameters_reflect_loaded_adapter,
+              test_qwen_training_loader_samples_full_split_reproducibly,
+              test_agriculture_guidance_and_safety,
+              test_vision_optional_runtime_fails_safely,
+              test_local_language_data_is_balanced_and_leakage_free,
+              test_authorized_krio_data_is_deduplicated_and_group_split,
+              test_local_language_evaluator_filters_authorized_source,
               test_qwen_verified_arithmetic_curriculum_and_math_eval,
               test_bible_alignment_tool):
         f(); print("passed", f.__name__)

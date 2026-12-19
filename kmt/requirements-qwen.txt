@@ -6,3 +6,5 @@ peft>=0.15,<1
 accelerate>=1.6,<2
 safetensors>=0.5,<1
 datasets>=3,<5
+hf-xet>=1,<2
+Pillow>=11,<12

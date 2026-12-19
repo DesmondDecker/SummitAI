@@ -93,8 +93,18 @@ class App:
             backend = AnthropicBackend()
         elif a.backend == "qwen":
             backend = LocalQwenBackend(a.qwen_model, a.qwen_adapter, a.qwen_device)
+        self.backend_name = a.backend
+        from kmt.backends import LocalVisionBackend
+        if getattr(a, "vision_model", None):
+            try:
+                self.vision_backend = LocalVisionBackend(a.vision_model, a.vision_device)
+            except Exception as exc:
+                raise SystemExit(str(exc))
+        else:
+            self.vision_backend = None
         self.dialogue = Dialogue(self.bot, robot, backend, SessionManager(a.max_sessions, a.session_ttl), a.max_chars)
         self.robot, self.api_key, self.max_chars, self.max_body = robot, a.api_key, a.max_chars, a.max_body
+        self.cors_origin = a.cors_origin
         self.accept_corrections, self.pending_path = a.accept_corrections, os.path.join(a.memory, "pending_corrections.jsonl")
         self.cache, self.limiter, self.metrics = LRU(a.cache_size), RateLimiter(a.rate, a.burst), Metrics()
         self.inflight, self.write_lock = threading.BoundedSemaphore(a.max_inflight), threading.Lock()
@@ -116,9 +126,15 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             ct, body = render(obj, "json")
         data = body.encode("utf-8")
+        cors = {}
+        origin = getattr(self.server.app, "cors_origin", "")
+        if origin:
+            cors = {"Access-Control-Allow-Origin": origin,
+                    "Access-Control-Allow-Headers": "Authorization, Content-Type",
+                    "Access-Control-Allow-Methods": "GET, POST, OPTIONS"}
         self.send_response(code)
         for k, v in {"Content-Type": ct, "Content-Length": str(len(data)), "Cache-Control": "no-store",
-                     "X-Content-Type-Options": "nosniff", **(headers or {})}.items():
+                     "X-Content-Type-Options": "nosniff", **cors, **(headers or {})}.items():
             self.send_header(k, v)
         self.end_headers(); self.wfile.write(data)
         self.status = code
@@ -164,16 +180,23 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         self._handle("POST")
 
+    def do_OPTIONS(self):
+        self._handle("OPTIONS")
+
     def _handle(self, method):
         t0, app = time.perf_counter(), self.server.app
         u = urlparse(self.path); path = u.path.rstrip("/") or "/"
         fmt = (parse_qs(u.query).get("format", ["json"])[0]).lower()
         self.status = 500
         try:
+            if method == "OPTIONS":
+                return self._send(204, {}, fmt)
             if fmt not in FORMATS:
                 return self._err(400, f"format must be one of {', '.join(FORMATS)}")
             if path == "/health" and method == "GET":
-                return self._send(200, dict(status="ok", langs=app.bot.langs, robot=bool(app.robot)), fmt)
+                return self._send(200, dict(status="ok", langs=app.bot.langs, robot=bool(app.robot), vision=bool(app.vision_backend)), fmt)
+            if path == "/ready" and method == "GET":
+                return self._send(200, dict(status="ready", backend=app.backend_name, vision=bool(app.vision_backend)), fmt)
             if not self._authorized():
                 return self._err(401, "missing or invalid API key", fmt, {"WWW-Authenticate": "Bearer"})
             ok, wait = app.limiter.allow(self.headers.get("Authorization") or self.client_address[0])
@@ -185,7 +208,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not app.robot:
                     return self._err(404, "robot control is not enabled", fmt)
                 return self._send(200, app.robot.emergency_stop("http"), fmt)
-            if method != "POST" or path not in ("/v1/chat", "/v1/translate", "/v1/identify", "/v1/correct"):
+            if method != "POST" or path not in ("/v1/chat", "/v1/translate", "/v1/identify", "/v1/correct", "/v1/vision"):
                 return self._err(404, "not found", fmt)
             body = self._body(fmt)
             if body is None:
@@ -212,6 +235,47 @@ class Handler(BaseHTTPRequestHandler):
 
     def _route(self, path, body, fmt):
         app = self.server.app
+        if path == "/v1/vision":
+            prompt = body.get("text", "Describe this image and identify visible crops or plant symptoms.")
+            image = body.get("image")
+            if not isinstance(prompt, str) or not prompt.strip():
+                return self._err(400, "'text' must be a non-empty string", fmt)
+            if not isinstance(image, str) or not image.strip():
+                return self._err(400, "'image' must be base64 data or an existing local file path", fmt)
+            if app.vision_backend is None:
+                return self._err(503, "vision backend is not configured", fmt)
+            max_tokens = body.get("max_tokens", 256)
+            if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or not 1 <= max_tokens <= 2048:
+                return self._err(400, "'max_tokens' must be an integer between 1 and 2048", fmt)
+            try:
+                reply = app.vision_backend.runtime.respond(prompt, image, max_new_tokens=max_tokens, allow_path=False)
+            except ValueError as exc:
+                return self._err(400, str(exc), fmt)
+            except Exception as exc:
+                return self._err(503, str(exc), fmt)
+            return self._send(200, dict(reply=reply, task="vision", source="backend:vision-local", safety="not-a-diagnosis"), fmt)
+        if path == "/v1/chat" and body.get("image"):
+            prompt = body.get("text", "Describe this image and identify visible crops or plant symptoms.")
+            image = body.get("image")
+            if not isinstance(prompt, str) or not prompt.strip():
+                return self._err(400, "'text' must be a non-empty string", fmt)
+            if not isinstance(image, str) or not image.strip():
+                return self._err(400, "'image' must be base64 data", fmt)
+            if app.vision_backend is None:
+                return self._err(503, "vision backend is not configured", fmt)
+            max_tokens = body.get("max_tokens", 256)
+            if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or not 1 <= max_tokens <= 2048:
+                return self._err(400, "'max_tokens' must be an integer between 1 and 2048", fmt)
+            try:
+                reply = app.vision_backend.runtime.respond(prompt, image, max_new_tokens=max_tokens, allow_path=False)
+            except ValueError as exc:
+                return self._err(400, str(exc), fmt)
+            except Exception as exc:
+                return self._err(503, str(exc), fmt)
+            sid = body.get("session", f"anon-{self.client_address[0]}")
+            if not isinstance(sid, str) or not SID.match(sid):
+                return self._err(400, "'session' must be 1-64 characters of letters, digits, _ . : -", fmt)
+            return self._send(200, dict(reply=reply, task="vision", session=sid, source="backend:vision-local", safety="not-a-diagnosis"), fmt)
         if path == "/v1/correct":
             f = {k: self._text(body, k, fmt) for k in ("src_lang", "src", "tgt_lang", "tgt")}
             if any(v is None for v in f.values()):
@@ -267,13 +331,16 @@ def parse_args(argv=None):
     ap.add_argument("--max-inflight", type=int, default=8, help="concurrent model computations before answering 503")
     ap.add_argument("--cache-size", type=int, default=5000); ap.add_argument("--max-sessions", type=int, default=10000)
     ap.add_argument("--session-ttl", type=int, default=3600); ap.add_argument("--max-chars", type=int, default=2000)
-    ap.add_argument("--max-body", type=int, default=16384)
+    ap.add_argument("--max-body", type=int, default=10 * 1024 * 1024)
+    ap.add_argument("--cors-origin", default=os.environ.get("SUMMIT_CORS_ORIGIN", ""), help="allowed browser origin; leave empty to disable CORS")
     ap.add_argument("--accept-corrections", action="store_true", help="apply corrections to memory immediately (trusted/private use only)")
     ap.add_argument("--robot", choices=["none", "sim"], default="none")
     ap.add_argument("--backend", choices=["none", "anthropic", "qwen"], default="none")
     ap.add_argument("--qwen-model", default=os.environ.get("SUMMIT_QWEN_MODEL"))
     ap.add_argument("--qwen-adapter", default=os.environ.get("SUMMIT_QWEN_ADAPTER"))
-    ap.add_argument("--qwen-device", choices=["auto", "cpu", "cuda"], default="auto")
+    ap.add_argument("--qwen-device", choices=["auto", "cpu", "cuda"], default=os.environ.get("SUMMIT_QWEN_DEVICE", "auto"))
+    ap.add_argument("--vision-model", default=os.environ.get("SUMMIT_VISION_MODEL"), help="local vision-language checkpoint directory")
+    ap.add_argument("--vision-device", choices=["auto", "cpu", "cuda"], default=os.environ.get("SUMMIT_VISION_DEVICE", "auto"))
     ap.add_argument("--allow-unauthenticated-robot", action="store_true")
     a = ap.parse_args(argv)
     if a.robot != "none" and not a.api_key and not a.allow_unauthenticated_robot:

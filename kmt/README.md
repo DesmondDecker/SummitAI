@@ -214,6 +214,10 @@ tests/test_all.py + tests/test_service.py   40 tests: service, robot fuzzing, di
 tools/bible_align.py  verse-align a local-language Bible with an English one (USFM or plain text), holds out whole books
 ```
 
+## App deployment
+
+See [docs/APP_PRODUCTION.md](docs/APP_PRODUCTION.md) for Docker, API, CORS, vision, and agriculture deployment guidance.
+
 ## Quick start
 ```
 pip install numpy
@@ -281,8 +285,50 @@ are excluded. Verify rights for government-produced manuals in your jurisdiction
 .\.venv-qwen\Scripts\python.exe tools\evaluate_qwen.py --model "$env:LOCALAPPDATA\SummitAI\models\Qwen3-0.6B-Base" --adapter outputs\summit-qwen3-0.6b-lora\adapter --out outputs\summit-qwen3-0.6b-lora\evaluation.json
 ```
 The trainer masks user/system tokens, trains only on assistant output, saves LoRA adapters separately, and logs validation loss.
-It does not train on the test split or modify the base model. The checked-in local corpus contains no verified Krio conversation
+Qwen3 thinking mode is disabled consistently in the training template and local runtime. It does not train on the test split or
+modify the base model. The checked-in local corpus contains no verified Krio conversation
 benchmark; native-speaker review is needed before claiming Krio gains.
+
+#### Measured Krio adapter
+The checked-in `summit-qwen3-0.6b-krio-r16-authorized-20261206` candidate is a task-specific
+LoRA adapter trained on approved Krio translation data plus public-domain/local-manual pairs.
+On the 4-example source-filtered held-out smoke benchmark, exact match remained 0.0 for both
+the base and adapter, while chrF improved from 0.0214 to 0.0952. This is a measurable improvement
+but is too small to claim strong translation quality or a "10/10" result. Run with:
+```powershell
+.\.venv-qwen\Scripts\python.exe chat_qwen.py --model "$env:LOCALAPPDATA\SummitAI\models\Qwen3-0.6B-Base" --adapter outputs\summit-qwen3-0.6b-krio-r16-authorized-20261206\adapter --device cpu
+.\.venv-qwen\Scripts\python.exe tools/evaluate_local_languages.py --model "$env:LOCALAPPDATA\SummitAI\models\Qwen3-0.6B-Base" --adapter outputs\summit-qwen3-0.6b-krio-r16-authorized-20261206\adapter --test-data data_qwen_local_languages/test.jsonl --source "Summit local manuals" --languages krio --groups-per-language 2 --device cpu --out outputs/summit-krio-evaluation.json
+```
+A native-speaker-reviewed Krio benchmark with everyday, non-religious domains is still required
+before any production quality claim.
+
+#### Fine-tune on local summarization examples
+For a local JSONL file with `system`, `user`, and `assistant` messages, the preparation tool validates each row, moves its task
+instruction into the user prompt, removes exact duplicates, and assigns identical source texts to the same deterministic
+90/5/5 train/validation/test split. The source license is not inferred; verify usage and redistribution rights independently.
+For instruction-following summarization, use the Qwen3-0.6B Instruct checkpoint rather than the pretrained-only Base checkpoint:
+```powershell
+hf download Qwen/Qwen3-0.6B --local-dir "$env:LOCALAPPDATA\SummitAI\models\Qwen3-0.6B-Instruct" --max-workers 1
+.\.venv-qwen\Scripts\python.exe tools\prepare_user_summaries.py --input "$env:USERPROFILE\Downloads\training data 27.txt" --out data_user_summaries
+.\.venv-qwen\Scripts\python.exe tools\train_qwen_lora.py --base-model "$env:LOCALAPPDATA\SummitAI\models\Qwen3-0.6B-Instruct" --base-model-id Qwen/Qwen3-0.6B --base-revision c1899de289a04d12100db370d81485cdf75e47ca --base-license Apache-2.0 --data data_user_summaries --output outputs\summit-qwen3-0.6b-user-summaries --max-steps 100 --max-examples 5000 --max-validation 512 --max-length 512 --learning-rate 1e-5 --eval-every 25 --device cpu
+.\.venv-qwen\Scripts\python.exe chat_qwen.py --model "$env:LOCALAPPDATA\SummitAI\models\Qwen3-0.6B-Instruct" --adapter outputs\summit-qwen3-0.6b-user-summaries\adapter --device cpu
+```
+The current trained candidate is in `outputs/summit-qwen3-0.6b-user-summaries-qwen3-instruct-20261201/adapter`. It updates only
+the LoRA adapter; the Qwen weights stay frozen, and Summit's default model is unchanged. Its validation loss was 1.0423.
+On a 12-example held-out smoke test, token F1 was 0.4086 versus 0.3863 for the untouched Instruct model; this small difference
+is not conclusive, and reviewed samples still contain factual errors. Keep the candidate task-specific and verify outputs
+before relying on it. Examples longer than `--max-length` are skipped and counted in the training log. These metrics do not
+establish broader intelligence or factual accuracy.
+
+To continue that candidate with about 10.1M trainable LoRA parameters, the trainer can expand its rank-8 adapter to rank 16.
+The expansion copies the learned rank-8 weights into the larger adapter, zero-initializes the added B dimensions, and keeps
+the adapter scaling unchanged. This preserves the starting model behavior; the new adapter is saved separately:
+```powershell
+.\.venv-qwen\Scripts\python.exe tools\train_qwen_lora.py --base-model "$env:LOCALAPPDATA\SummitAI\models\Qwen3-0.6B-Instruct" --data data_user_summaries_20261128 --output outputs\summit-qwen3-0.6b-user-summaries-r16-continued --expand-adapter outputs\summit-qwen3-0.6b-user-summaries-qwen3-instruct-20261201\adapter --max-steps 100 --max-examples 5000 --max-validation 512 --max-length 512 --learning-rate 1e-5 --eval-every 25 --device cpu
+.\.venv-qwen\Scripts\python.exe chat_qwen.py --model "$env:LOCALAPPDATA\SummitAI\models\Qwen3-0.6B-Instruct" --adapter outputs\summit-qwen3-0.6b-user-summaries-r16-continued\adapter --device cpu
+```
+The exact trainable parameter count is recorded in the output manifest. This increases adapter capacity, not the frozen
+0.6B base model's parameter count, and does not guarantee better summaries.
 
 ### Qwen3-4B student training
 The approved larger student is the official `Qwen/Qwen3-4B` checkpoint (4,022,468,096 parameters; Apache-2.0), not the
